@@ -1,6 +1,6 @@
 // Saves every file of the app on the phone, so it opens and reads cards with no internet.
 // Change VERSION whenever any file changes; phones then fetch the new copy next time they are online.
-const VERSION = 'timecards-4';
+const VERSION = 'timecards-5';
 const FILES = ['./', 'index.html', 'style.css', 'manifest.json', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
   'js/main.js', 'js/camera.js', 'js/card.js', 'js/punches.js', 'js/reader.js', 'js/rules.js', 'js/hours.js', 'js/storage.js',
   'model/reader.onnx', 'model/letters.json', 'lib/ort.wasm.min.mjs', 'lib/ort-wasm-simd-threaded.mjs', 'lib/ort-wasm-simd-threaded.wasm'];

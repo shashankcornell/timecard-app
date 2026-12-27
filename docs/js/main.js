@@ -25,17 +25,34 @@ function ask(text, yes) {
   return new Promise(r => { const end = v => () => { $('ask').hidden = true; r(v); }; $('askYes').onclick = end(true); $('askNo').onclick = end(false); });
 }
 
+// ---------- when something goes wrong, say what ----------
+const VERSION = 5, STEP = 'timecards.step';
+const step = t => { try { t ? localStorage.setItem(STEP, t) : localStorage.removeItem(STEP); } catch { /* private browsing */ } };
+$('problemOk').onclick = () => { $('problem').hidden = true; };
+function problem(text, e) {
+  const os = navigator.userAgent.match(/(?:iPhone OS|CPU OS|Android) [\d_.]+/)?.[0].replace(/_/g, '.') ?? '';
+  $('problemText').textContent = text; $('problemDetail').textContent = `Details: ${e ? `${e.name || 'Error'}: ${e.message || e}` : 'page closed'} | ${os} | version ${VERSION}`.slice(0, 400);
+  $('problem').hidden = false;
+}
+try { // a step still recorded means the phone shut the page down in the middle of it
+  const s = localStorage.getItem(STEP);
+  if (s) { step(''); problem(`The phone closed the app while it was ${s}. Close other apps and try again. If it keeps happening, send a screenshot of this message.`, new Error('stopped while ' + s)); }
+} catch { /* private browsing */ }
+
 // ---------- the reader, and offline use ----------
 const inFrame = self !== top;
-async function fetchBytes(url, onPart) {
+async function fetchBytes(url, size, onPart) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(url + ' ' + res.status);
   if (!res.body) return new Uint8Array(await res.arrayBuffer());
-  const parts = [], rd = res.body.getReader(); let n = 0;
-  for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; onPart(n); }
-  const all = new Uint8Array(n); n = 0;
-  for (const p of parts) { all.set(p, n); n += p.length; }
-  return all;
+  // Fill one buffer as it arrives, so the file is never in memory twice.
+  let all = new Uint8Array(size), n = 0; const rd = res.body.getReader();
+  for (;;) {
+    const { done, value } = await rd.read(); if (done) break;
+    if (n + value.length > all.length) { const more = new Uint8Array((n + value.length) * 1.2 | 0); more.set(all); all = more; }
+    all.set(value, n); n += value.length; onPart(n);
+  }
+  return n === all.length ? all : all.slice(0, n);
 }
 let ready = null;
 function prepare() {
@@ -43,21 +60,23 @@ function prepare() {
     const mb = n => Math.round(n / 1048576), got = { a: 0, b: 0 }, tell = () => { $('status').textContent = `Loading the reader: ${mb(got.a + got.b)} MB of about 35 MB`; };
     const [ort, wasm, model, letters] = await Promise.all([
       import('../lib/ort.wasm.min.mjs'),
-      fetchBytes('lib/ort-wasm-simd-threaded.wasm', n => { got.a = n; tell(); }),
-      fetchBytes('model/reader.onnx', n => { got.b = n; tell(); }),
+      fetchBytes('lib/ort-wasm-simd-threaded.wasm', 14848852, n => { got.a = n; tell(); }),
+      fetchBytes('model/reader.onnx', 21234383, n => { got.b = n; tell(); }),
       fetch('model/letters.json').then(r => r.json()),
     ]);
     ort.env.wasm.numThreads = 1; ort.env.wasm.wasmBinary = wasm;
     ort.env.wasm.wasmPaths = new URL('lib/', document.baseURI).href;
     await loadReader(ort, model, letters);
+    ort.env.wasm.wasmBinary = undefined; // loaded, so the copy can go
     $('status').textContent = 'Ready';
-  })().catch(e => { ready = null; console.error(e); $('status').textContent = 'The reader did not load. Check the internet and try again.'; throw e; });
+  })().catch(e => { ready = null; console.error(e); $('status').textContent = 'The reader did not load. Check the internet and try again.'; problem('The part that reads the times did not start on this phone.', e); throw e; });
 }
+let touched = false; addEventListener('pointerdown', () => { touched = true; }, { capture: true, once: true });
 async function offline() {
   if (inFrame || !('serviceWorker' in navigator)) return;
   try {
     // When a new version has been saved, switch to it, but never while a card is open.
-    if (navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener('controllerchange', () => { if (!card && !$('home').hidden) location.reload(); }, { once: true });
+    if (navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener('controllerchange', () => { if (!touched) location.reload(); }, { once: true });
     await navigator.serviceWorker.register('service-worker.js');
     await navigator.serviceWorker.ready; // resolves only after every file has been saved
     navigator.storage?.persist?.();
@@ -69,22 +88,26 @@ prepare().then(offline, () => {});
 // ---------- photo ----------
 async function openPhoto(file) {
   if (!file) return;
+  $('problem').hidden = true; step('opening the photo');
   $('busyTitle').textContent = 'Finding the card'; $('bar').removeAttribute('value'); show('busy'); await pause();
-  const url = URL.createObjectURL(file);
+  let url;
   try {
-    const im = new Image(); im.src = url; await im.decode(); // the browser turns the photo upright
+    if (file instanceof HTMLCanvasElement) return await locate(file);
+    url = URL.createObjectURL(file);
+    const im = new Image(); // the browser turns the photo upright
+    await new Promise((ok, no) => { im.onload = ok; im.onerror = () => no(new Error(`cannot open ${file.type || 'this file'}, ${file.size} bytes`)); im.src = url; });
     const k = Math.min(1, 2212 / Math.max(im.naturalWidth, im.naturalHeight));
     const c = el('canvas', { width: Math.round(im.naturalWidth * k), height: Math.round(im.naturalHeight * k) });
     c.getContext('2d', { willReadFrequently: true }).drawImage(im, 0, 0, c.width, c.height);
     await locate(c);
   } catch (e) {
-    console.error(e); show('home'); $('status').textContent = 'That photo could not be opened. Try another one.';
-  } finally { URL.revokeObjectURL(url); }
+    console.error(e); show('home'); problem('That photo could not be opened.', e);
+  } finally { if (url) URL.revokeObjectURL(url); step(''); }
 }
 const pixels = c => c.getContext('2d').getImageData(0, 0, c.width, c.height);
 const inside = (q, c) => q.map(([x, y]) => [Math.max(8, Math.min(c.width - 8, x)), Math.max(8, Math.min(c.height - 8, y))]);
 async function locate(c) {
-  photo = c; await pause();
+  photo = c; step('finding the card'); await pause();
   const r = findCard(pixels(c)); quad = inside(r.quad, c);
   if (r.found && r.score > 0.55) return readCard();
   adjust(true);
@@ -118,9 +141,10 @@ for (const id of ['camera', 'gallery']) $(id).onchange = e => { const f = e.targ
 
 $('shoot').onclick = async () => {
   $('shoot').disabled = true;
-  try { $('camNote').hidden = true; const shot = await takePhoto(); if (shot) await openPhoto(shot); }
+  try { $('camNote').hidden = true; $('problem').hidden = true; step('using the camera'); const shot = await takePhoto(); step(''); if (shot) await openPhoto(shot); }
   catch (e) {
-    console.warn('camera', e.name);
+    console.warn('camera', e.name); step('');
+    if (!['NotAllowedError', 'NotFoundError', 'NotSupportedError', 'SecurityError'].includes(e.name)) problem('The camera did not take the picture.', e);
     $('camNote').textContent = e.name === 'NotFoundError' ? 'No camera was found on this device.'
       : inFrame ? 'The camera is blocked here. If you are in the Claude app, open this page in Chrome and allow the camera. Or try the button below.'
       : 'The camera is not allowed for this app. Allow it in the browser settings, or use the button below.';
@@ -132,16 +156,21 @@ $('shoot').onclick = async () => {
 async function readCard() {
   $('busyTitle').textContent = 'Reading the card'; $('bar').removeAttribute('value'); show('busy'); await pause();
   try {
-    await prepare();
+    step('getting the reader ready');
+    let failed = null; await prepare().catch(e => { failed = e; });
+    step('reading the times');
     const t0 = performance.now(); sheet = straighten(pixels(photo), quad);
-    const readings = await readPunches(sheet, read, judge, async (i, n) => {
-      $('busyTitle').textContent = `Reading punch ${i + 1} of ${n}`; $('bar').value = i / n; await pause();
-    });
+    const tell = async (i, n) => { $('busyTitle').textContent = `Reading punch ${i + 1} of ${n}`; $('bar').value = i / n; await pause(); };
+    let readings;
+    if (!failed) try { readings = await readPunches(sheet, read, judge, tell); } catch (e) { console.error(e); failed = e; }
+    // Reader not working on this phone: still cut out every punch, for a person to type in.
+    readings ??= await readPunches(sheet, async () => '', judge, tell);
     const r = buildCard(readings);
     card = { id: null, name: '', week: iso(r.week ?? thisMonday()), weekSure: r.week != null, rate: '', off: r.off, shifts: r.shifts, seconds: (performance.now() - t0) / 1000 };
     console.info(`read ${readings.length} punches in ${card.seconds.toFixed(1)} s`);
     dirty = true; review();
-  } catch (e) { console.error(e); show('home'); $('status').textContent = 'The card could not be read. Check that the reader has loaded, then try again.'; }
+    if (failed) problem('The times could not be read automatically on this phone. The punches are shown below so you can type the times in.', failed);
+  } catch (e) { console.error(e); show('home'); problem('The card could not be read.', e); } finally { step(''); }
 }
 const thisMonday = () => { const n = new Date(), t = Date.UTC(n.getFullYear(), n.getMonth(), n.getDate()); return t - weekdayOf(t) * DAY; };
 $('blank').onclick = () => { sheet = null; photo = null; card = { id: null, name: '', week: iso(thisMonday()), weekSure: true, rate: '', off: [], shifts: [] }; dirty = false; review(); };
