@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Time card reader</title>
+<meta name="claude:search" content="Scan a paper punch-clock time card with a phone camera. The page reads the stamped times on the device, shows them in an editable table to review, then adds up total hours and multiplies by an hourly rate to give total pay.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1d5a3c">
+<meta name="apple-mobile-web-app-title" content="Time cards">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Time cards</h1>
+  <p id="status" role="status">Getting the reader ready</p>
+</header>
+<main>
+  <section id="home">
+    <div class="start">
+      <h2>Scan a time card</h2>
+      <p>Lay the card flat in good light and fit the whole card in the photo, from the name down past Sunday.</p>
+      <button id="shoot" class="btn main">Take a photo</button>
+      <p id="camNote" class="note" role="status" hidden></p>
+      <label id="phoneCam" class="btn" hidden><input id="camera" type="file" accept="image/*" capture="environment">Use the phone's camera</label>
+      <label class="btn"><input id="gallery" type="file" accept="image/*">Choose a photo</label>
+      <button id="blank" class="link">Type the times in by hand</button>
+    </div>
+    <div id="savedBox" hidden>
+      <h2>Saved cards</h2>
+      <ul id="saved"></ul>
+      <button id="export" class="btn">Export all as a spreadsheet</button>
+      <p id="exportNote" class="note"></p>
+    </div>
+  </section>
+
+  <section id="adjust" hidden>
+    <h2>Line up the card</h2>
+    <p id="adjustMsg">Drag the four dots to the corners of the box where the times are stamped, from the top line of Monday to the bottom line of Sunday.</p>
+    <div class="photo"><canvas id="photo"></canvas></div>
+    <div class="row"><button id="rotate" class="btn">Turn photo</button><button id="readBtn" class="btn main">Read the times</button></div>
+    <button class="link" data-home>Cancel</button>
+  </section>
+
+  <section id="busy" hidden>
+    <h2 id="busyTitle">Reading the card</h2>
+    <progress id="bar" max="1" value="0"></progress>
+  </section>
+
+  <section id="review" hidden>
+    <p id="banner" role="status"></p>
+    <div class="fields">
+      <label>Name<input id="name" list="names" autocomplete="off" placeholder="Employee"></label><datalist id="names"></datalist>
+      <label>Week starting Monday<input id="week" type="date"></label>
+    </div>
+    <div id="days"></div>
+    <details id="cardView"><summary>Show the scanned card</summary><canvas id="sheet"></canvas><button id="again" class="btn">Adjust corners and read again</button></details>
+    <div class="pay">
+      <div class="line"><span>Total hours</span><strong id="hours"></strong></div>
+      <label class="line"><span>Pay per hour</span><span class="money">$<input id="rate" inputmode="decimal" placeholder="0.00" autocomplete="off"></span></label>
+      <div class="line grand"><span>Total pay</span><strong id="total"></strong></div>
+      <p id="hold" class="note"></p>
+      <button id="save" class="btn main">Save card</button>
+    </div>
+    <button class="link" data-home>Back to start</button>
+  </section>
+</main>
+<div id="cam" role="dialog" aria-label="Camera" hidden>
+  <video id="live" playsinline muted></video><div id="guide"></div>
+  <p>Fit the whole card inside the outline</p>
+  <div id="camBar"><button id="camClose">Cancel</button><button id="shutter" aria-label="Take the photo"></button><span></span></div>
+</div>
+<div id="ask" role="alertdialog" aria-labelledby="askText" hidden><div><p id="askText"></p><div class="row"><button id="askNo" class="btn">Cancel</button><button id="askYes" class="btn main"></button></div></div></div>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

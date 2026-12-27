@@ -1,0 +1,246 @@
+import { findCard, straighten } from './card.js';
+import { readPunches } from './punches.js';
+import { loadReader, read } from './reader.js';
+import { buildCard, judge, minutes, iso, fromIso, weekdayOf } from './rules.js';
+import { totals, hm, clock } from './hours.js';
+import { takePhoto } from './camera.js';
+import { load, store, csv } from './storage.js';
+
+const $ = id => document.getElementById(id), DAY = 864e5;
+const NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+const pause = () => new Promise(r => setTimeout(r, 15));
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+const dateOf = (week, d) => iso(fromIso(week) + d * DAY);
+const pretty = t => new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
+const usd = n => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+
+let photo = null, quad = null, card = null, sheet = null, dirty = false;
+
+function show(id) {
+  for (const s of document.querySelectorAll('main > section')) s.hidden = s.id !== id;
+  scrollTo(0, 0);
+}
+function ask(text, yes) {
+  $('askText').textContent = text; $('askYes').textContent = yes; $('ask').hidden = false; $('askNo').focus();
+  return new Promise(r => { const end = v => () => { $('ask').hidden = true; r(v); }; $('askYes').onclick = end(true); $('askNo').onclick = end(false); });
+}
+
+// ---------- the reader, and offline use ----------
+const inFrame = self !== top;
+async function fetchBytes(url, onPart) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(url + ' ' + res.status);
+  if (!res.body) return new Uint8Array(await res.arrayBuffer());
+  const parts = [], rd = res.body.getReader(); let n = 0;
+  for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; onPart(n); }
+  const all = new Uint8Array(n); n = 0;
+  for (const p of parts) { all.set(p, n); n += p.length; }
+  return all;
+}
+let ready = null;
+function prepare() {
+  return ready ??= (async () => {
+    const mb = n => Math.round(n / 1048576), got = { a: 0, b: 0 }, tell = () => { $('status').textContent = `Loading the reader: ${mb(got.a + got.b)} MB of about 35 MB`; };
+    const [ort, wasm, model, letters] = await Promise.all([
+      import('../lib/ort.wasm.min.mjs'),
+      fetchBytes('lib/ort-wasm-simd-threaded.wasm', n => { got.a = n; tell(); }),
+      fetchBytes('model/reader.onnx', n => { got.b = n; tell(); }),
+      fetch('model/letters.json').then(r => r.json()),
+    ]);
+    ort.env.wasm.numThreads = 1; ort.env.wasm.wasmBinary = wasm;
+    ort.env.wasm.wasmPaths = new URL('lib/', document.baseURI).href;
+    await loadReader(ort, model, letters);
+    $('status').textContent = 'Ready';
+  })().catch(e => { ready = null; console.error(e); $('status').textContent = 'The reader did not load. Check the internet and try again.'; throw e; });
+}
+async function offline() {
+  if (inFrame || !('serviceWorker' in navigator)) return;
+  try {
+    await navigator.serviceWorker.register('service-worker.js');
+    await navigator.serviceWorker.ready; // resolves only after every file has been saved
+    navigator.storage?.persist?.();
+    await ready; $('status').textContent = 'Ready to use offline';
+  } catch (e) { console.error(e); }
+}
+prepare().then(offline, () => {});
+
+// ---------- photo ----------
+async function openPhoto(file) {
+  if (!file) return;
+  $('busyTitle').textContent = 'Finding the card'; $('bar').removeAttribute('value'); show('busy'); await pause();
+  const url = URL.createObjectURL(file);
+  try {
+    const im = new Image(); im.src = url; await im.decode(); // the browser turns the photo upright
+    const k = Math.min(1, 2212 / Math.max(im.naturalWidth, im.naturalHeight));
+    const c = el('canvas', { width: Math.round(im.naturalWidth * k), height: Math.round(im.naturalHeight * k) });
+    c.getContext('2d', { willReadFrequently: true }).drawImage(im, 0, 0, c.width, c.height);
+    await locate(c);
+  } catch (e) {
+    console.error(e); show('home'); $('status').textContent = 'That photo could not be opened. Try another one.';
+  } finally { URL.revokeObjectURL(url); }
+}
+const pixels = c => c.getContext('2d').getImageData(0, 0, c.width, c.height);
+const inside = (q, c) => q.map(([x, y]) => [Math.max(8, Math.min(c.width - 8, x)), Math.max(8, Math.min(c.height - 8, y))]);
+async function locate(c) {
+  photo = c; await pause();
+  const r = findCard(pixels(c)); quad = inside(r.quad, c);
+  if (r.found && r.score > 0.55) return readCard();
+  adjust(true);
+}
+function adjust(lost) {
+  $('adjustMsg').textContent = (lost ? 'I could not find the card for certain. ' : '') + 'Drag the four dots to the corners of the box where the times are stamped, from the top line of Monday to the bottom line of Sunday.';
+  show('adjust'); draw();
+}
+function draw() {
+  const v = $('photo'), g = v.getContext('2d'); v.width = photo.width; v.height = photo.height;
+  g.drawImage(photo, 0, 0);
+  const u = photo.width / v.clientWidth;
+  g.lineWidth = 2.5 * u; g.strokeStyle = '#ff7a00'; g.beginPath(); quad.forEach(p => g.lineTo(...p)); g.closePath(); g.stroke();
+  for (const p of quad) { g.beginPath(); g.arc(p[0], p[1], 13 * u, 0, 7); g.fillStyle = '#ff7a0055'; g.fill(); g.stroke(); g.beginPath(); g.arc(p[0], p[1], 2 * u, 0, 7); g.fillStyle = '#ff7a00'; g.fill(); }
+}
+let drag = null;
+const spot = e => { const b = $('photo').getBoundingClientRect(), u = photo.width / b.width; return [(e.clientX - b.left) * u, (e.clientY - b.top) * u, u]; };
+$('photo').onpointerdown = e => {
+  const [x, y] = spot(e), d = quad.map(p => Math.hypot(p[0] - x, p[1] - y)), i = d.indexOf(Math.min(...d));
+  drag = { i, dx: quad[i][0] - x, dy: quad[i][1] - y }; $('photo').setPointerCapture(e.pointerId);
+};
+$('photo').onpointermove = e => { if (!drag) return; const [x, y] = spot(e); quad[drag.i] = [Math.max(0, Math.min(photo.width, x + drag.dx)), Math.max(0, Math.min(photo.height, y + drag.dy))]; draw(); };
+$('photo').onpointerup = $('photo').onpointercancel = () => { drag = null; };
+$('rotate').onclick = async () => {
+  const c = el('canvas', { width: photo.height, height: photo.width }), g = c.getContext('2d', { willReadFrequently: true });
+  g.translate(c.width, 0); g.rotate(Math.PI / 2); g.drawImage(photo, 0, 0);
+  photo = c; quad = inside(findCard(pixels(c)).quad, c); adjust(false);
+};
+$('readBtn').onclick = () => readCard();
+for (const id of ['camera', 'gallery']) $(id).onchange = e => { const f = e.target.files[0]; e.target.value = ''; openPhoto(f); };
+
+$('shoot').onclick = async () => {
+  $('shoot').disabled = true;
+  try { $('camNote').hidden = true; const shot = await takePhoto(); if (shot) await openPhoto(shot); }
+  catch (e) {
+    console.warn('camera', e.name);
+    $('camNote').textContent = e.name === 'NotFoundError' ? 'No camera was found on this device.'
+      : inFrame ? 'The camera is blocked here. If you are in the Claude app, open this page in Chrome and allow the camera. Or try the button below.'
+      : 'The camera is not allowed for this app. Allow it in the browser settings, or use the button below.';
+    $('camNote').hidden = false; $('phoneCam').hidden = false;
+  } finally { $('shoot').disabled = false; }
+};
+
+// ---------- reading ----------
+async function readCard() {
+  $('busyTitle').textContent = 'Reading the card'; $('bar').removeAttribute('value'); show('busy'); await pause();
+  try {
+    await prepare();
+    const t0 = performance.now(); sheet = straighten(pixels(photo), quad);
+    const readings = await readPunches(sheet, read, judge, async (i, n) => {
+      $('busyTitle').textContent = `Reading punch ${i + 1} of ${n}`; $('bar').value = i / n; await pause();
+    });
+    const r = buildCard(readings);
+    card = { id: null, name: '', week: iso(r.week ?? thisMonday()), weekSure: r.week != null, rate: '', off: r.off, shifts: r.shifts, seconds: (performance.now() - t0) / 1000 };
+    console.info(`read ${readings.length} punches in ${card.seconds.toFixed(1)} s`);
+    dirty = true; review();
+  } catch (e) { console.error(e); show('home'); $('status').textContent = 'The card could not be read. Check that the reader has loaded, then try again.'; }
+}
+const thisMonday = () => { const n = new Date(), t = Date.UTC(n.getFullYear(), n.getMonth(), n.getDate()); return t - weekdayOf(t) * DAY; };
+$('blank').onclick = () => { sheet = null; photo = null; card = { id: null, name: '', week: iso(thisMonday()), weekSure: true, rate: '', off: [], shifts: [] }; dirty = false; review(); };
+
+// ---------- the table ----------
+function review() {
+  $('name').value = card.name; $('week').value = card.week; $('rate').value = card.rate;
+  $('names').replaceChildren(...[...new Set(load().map(c => c.name))].map(n => el('option', { value: n })));
+  $('cardView').hidden = !sheet; $('cardView').open = false;
+  if (sheet) { const c = $('sheet'); c.width = sheet.width; c.height = sheet.height; c.getContext('2d').putImageData(new ImageData(sheet.data, sheet.width, sheet.height), 0, 0); }
+  days(); show('review');
+}
+const toInput = t => t == null ? '' : `${String(t / 60 | 0).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`;
+const fromInput = v => v ? +v.slice(0, 2) * 60 + +v.slice(3, 5) : null;
+
+function days() {
+  $('days').replaceChildren(...NAMES.map((n, d) => {
+    const mine = card.shifts.filter(s => s.day === d), day = el('div', { className: 'day' });
+    const add = el('button', { className: 'add', textContent: 'Add shift', ariaLabel: `Add shift on ${n}` });
+    add.onclick = () => { card.shifts.push({ day: d, start: null, end: null, crops: [], why: [], ok: true }); card.shifts.sort((a, b) => a.day - b.day); dirty = true; days(); };
+    const note = card.off.includes(d) && !mine.length ? ' · Day off' : mine.length ? '' : ' · No punches';
+    day.append(el('h3', {}, el('div', {}, n + ' ', el('span', { textContent: pretty(fromIso(card.week) + d * DAY) + note })), add), ...mine.map(row));
+    return day;
+  }));
+  sums();
+}
+function row(s) {
+  const box = el('div', { className: 'shift' }), out = el('output');
+  const field = (label, key) => {
+    const i = el('input', { type: 'time', value: toInput(s[key]), ariaLabel: `${label}, ${NAMES[s.day]}` });
+    i.oninput = () => { s[key] = fromInput(i.value); dirty = true; paint(); sums(); };
+    return el('label', {}, label, i);
+  };
+  const del = el('button', { className: 'del', textContent: '×', ariaLabel: `Remove this ${NAMES[s.day]} shift` });
+  del.onclick = async () => { if ((s.start == null && s.end == null) || await ask(`Remove this ${NAMES[s.day]} shift?`, 'Remove')) { card.shifts = card.shifts.filter(x => x !== s); dirty = true; days(); } };
+  const why = el('p', { className: 'why' }), yes = el('button', { className: 'btn confirm', textContent: 'These times are right' });
+  yes.onclick = () => { s.ok = true; dirty = true; paint(); sums(); };
+  const clips = el('div', { className: 'clips' }), pics = (s.crops || []).filter(Boolean);
+  for (const p of pics) { const c = el('canvas', { width: p.width, height: p.height }); c.getContext('2d').putImageData(new ImageData(p.data, p.width, p.height), 0, 0); c.setAttribute('role', 'img'); c.setAttribute('aria-label', 'Photo of the punch'); clips.append(c); }
+  if (pics.length) box.append(clips);
+  box.append(el('div', { className: 'times' }, field('In', 'start'), field('Out', 'end'), del, out), why, yes);
+  function paint() {
+    const m = minutes(s), late = m != null && s.end < s.start, waiting = !s.ok || m == null;
+    out.textContent = m == null ? '' : hm(m) + (late ? ', out the next day' : '');
+    box.classList.toggle('flag', waiting);
+    why.textContent = m == null ? [...s.why, `Fill in the ${s.start == null ? 'in' : 'out'} time.`].join('. ') : s.why.join('. ');
+    why.hidden = !waiting || !why.textContent; yes.hidden = s.ok || m == null;
+  }
+  paint(); return box;
+}
+function sums() {
+  const rate = parseFloat(String(card.rate).replace(',', '.')) || 0, t = totals(card.shifts, rate), n = t.waiting, held = n > 0 || !card.weekSure;
+  $('banner').hidden = !card.shifts.length && card.weekSure;
+  $('banner').className = held ? '' : 'ok';
+  $('banner').textContent = n ? `Check ${n} highlighted ${n === 1 ? 'shift' : 'shifts'} before the total is shown` : !card.weekSure ? 'No printed date was found. Set the week below.' : 'Every shift is ready. Compare them with the card before you save.';
+  $('hours').textContent = held ? 'Waiting' : hm(t.mins);
+  $('total').textContent = held ? 'Waiting' : t.pay == null ? '$0.00' : usd(t.pay);
+  $('hold').textContent = held ? 'Totals appear once everything above is checked.' : `${(t.mins / 60).toFixed(2)} hours at ${usd(rate)} an hour. Before tax, with no lunch deduction, rounding or overtime.`;
+  $('save').disabled = held || !card.shifts.length;
+}
+$('name').oninput = e => {
+  card.name = e.target.value; dirty = true;
+  const last = load().find(c => c.name.toLowerCase() === card.name.trim().toLowerCase());
+  if (last && !card.rate && last.rate) { card.rate = last.rate; $('rate').value = last.rate; sums(); }
+};
+$('week').onchange = e => { if (!e.target.value) { e.target.value = card.week; return; } const t = fromIso(e.target.value); card.week = iso(t - weekdayOf(t) * DAY); e.target.value = card.week; card.weekSure = true; dirty = true; days(); };
+$('rate').oninput = e => { e.target.value = e.target.value.replace(/[^\d.,]/g, ''); card.rate = e.target.value; dirty = true; sums(); };
+$('again').onclick = async () => { if (await ask('Reading again replaces the times in the table.', 'Read again')) adjust(false); };
+
+// ---------- saving ----------
+$('save').onclick = async () => {
+  const name = card.name.trim();
+  if (!name) { $('name').focus(); $('hold').textContent = 'Enter a name to save this card.'; return; }
+  const list = load(), same = list.find(c => c.id !== card.id && c.week === card.week && c.name.toLowerCase() === name.toLowerCase());
+  if (same && !await ask(`${name} already has a saved card for this week. Replace it?`, 'Replace')) return;
+  const rate = parseFloat(String(card.rate).replace(',', '.')) || 0, t = totals(card.shifts, rate);
+  const rec = { id: card.id || String(Date.now()), name, week: card.week, rate: rate || '', off: card.off, mins: t.mins, pay: t.pay, shifts: card.shifts.map(({ day, start, end }) => ({ day, start, end })) };
+  if (!store([rec, ...list.filter(c => c.id !== rec.id && c !== same)])) { $('hold').textContent = 'This phone would not save the card. Write the total down before you leave.'; return; }
+  dirty = false; home();
+};
+function home() {
+  const list = load().sort((a, b) => b.week.localeCompare(a.week) || a.name.localeCompare(b.name));
+  $('savedBox').hidden = !list.length; $('exportNote').textContent = '';
+  $('saved').replaceChildren(...list.map(c => {
+    const open = el('button', {}, c.name, el('small', { textContent: `Week of ${pretty(fromIso(c.week))} · ${hm(c.mins)}` }));
+    open.onclick = () => { sheet = null; card = { ...c, rate: c.rate ? String(c.rate) : '', weekSure: true, shifts: c.shifts.map(s => ({ ...s, crops: [], why: [], ok: true })) }; dirty = false; review(); };
+    const del = el('button', { className: 'del', textContent: '×', ariaLabel: `Delete ${c.name}` });
+    del.onclick = async () => { if (await ask(`Delete ${c.name}'s card for the week of ${pretty(fromIso(c.week))}?`, 'Delete')) { store(load().filter(x => x.id !== c.id)); home(); } };
+    return el('li', {}, open, el('strong', { textContent: c.pay == null ? '' : usd(c.pay) }), del);
+  }));
+  photo = sheet = card = null; show('home');
+}
+for (const b of document.querySelectorAll('[data-home]')) b.onclick = async () => { if (!dirty || await ask('Leave without saving this card?', 'Leave')) { dirty = false; home(); } };
+addEventListener('beforeunload', e => { if (dirty) e.preventDefault(); });
+$('export').textContent = inFrame ? 'Copy all for a spreadsheet' : 'Export all as a spreadsheet';
+$('export').onclick = async () => {
+  const text = csv(load(), { clock, dateOf, minutes }), file = new File([text], `time-cards-${iso(Date.now())}.csv`, { type: 'text/csv' });
+  try {
+    if (inFrame) { await navigator.clipboard.writeText(csv(load(), { clock, dateOf, minutes }, '\t').slice(1)); $('exportNote').textContent = 'Copied. Paste it into a spreadsheet.'; return; }
+    if (navigator.canShare?.({ files: [file] })) return await navigator.share({ files: [file] });
+    const a = el('a', { href: URL.createObjectURL(file), download: file.name }); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  } catch (e) { if (e.name !== 'AbortError') $('exportNote').textContent = 'The export did not work on this phone.'; }
+};
+home();
