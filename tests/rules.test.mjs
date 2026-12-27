@@ -37,3 +37,13 @@ test('back-to-back night shifts', () => assert.deepEqual(T(go(two(12, '26DEC24 1
 test('Sunday night into Monday', () => assert.deepEqual(T(go(two(0, '26DEC21 9:00AM'), two(3, '26DEC21 5:00PM'), two(24, '26DEC27 11:00PM'), two(26, '26DEC28 7:00AM'))), [[0, 480, true], [6, 480, true]]));
 test('whole grid a day off is flagged', () => assert.ok(go(two(4, '26DEC21 9:00AM'), two(7, '26DEC21 1:00PM'), two(8, '26DEC22 9:00AM'), two(11, '26DEC22 1:00PM')).shifts.every(s => !s.ok)));
 test('a misread date is flagged', () => { const c = go(two(0, '26DEC21 9:00AM'), two(3, '26DEC22 5:00PM'), two(4, '26DEC22 9:00AM'), two(7, '26DEC22 5:00PM')); assert.ok(c.shifts.some(s => !s.ok), JSON.stringify(c)); });
+test('overtime and tax', () => {
+  const week = h => [{ start: 0, end: at(12), ok: true }, { start: 0, end: at(12), ok: true }, { start: 0, end: at(12), ok: true }, { start: 0, end: at(h - 36), ok: true }];
+  const f = (h, r, o) => { const { over, regular, extra, gross, taken, pay } = totals(week(h), r, o); return [over / 60, regular, extra, gross, taken, pay]; };
+  assert.deepEqual(f(45, 20, { overtime: true }), [5, 800, 150, 950, 0, 950]);
+  assert.deepEqual(f(45, 20, {}), [0, 900, 0, 900, 0, 900]);
+  assert.deepEqual(f(40, 20, { overtime: true }), [0, 800, 0, 800, 0, 800]);
+  assert.deepEqual(f(45, 20, { overtime: true, tax: 10 }), [5, 800, 150, 950, 95, 855]);
+  assert.deepEqual(f(45, 20, { tax: 7.65 }), [0, 900, 0, 900, 68.85, 831.15]);
+  assert.deepEqual(f(45, 20, { tax: 0 }), [0, 900, 0, 900, 0, 900]);
+});

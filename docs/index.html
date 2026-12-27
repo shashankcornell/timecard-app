@@ -60,7 +60,11 @@
     <div class="pay">
       <div class="line"><span>Total hours</span><strong id="hours"></strong></div>
       <label class="line"><span>Pay per hour</span><span class="money">$<input id="rate" inputmode="decimal" placeholder="0.00" autocomplete="off"></span></label>
-      <div class="line grand"><span>Total pay</span><strong id="total"></strong></div>
+      <label class="check"><input id="overtime" type="checkbox"><span>Pay overtime<small>1.5 times the hourly pay after 40 hours</small></span></label>
+      <div class="taxRow"><label class="check"><input id="taxOn" type="checkbox"><span>Deduct tax<small>At a rate you enter</small></span></label>
+        <label id="taxBox" class="money" hidden><input id="tax" inputmode="decimal" placeholder="0" autocomplete="off" aria-label="Tax rate, percent">%</label></div>
+      <div id="lines"></div>
+      <div class="line grand"><span id="totalName">Total pay</span><strong id="total"></strong></div>
       <p id="hold" class="note"></p>
       <button id="save" class="btn main">Save card</button>
     </div>

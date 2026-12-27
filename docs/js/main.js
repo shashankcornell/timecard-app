@@ -2,7 +2,7 @@ import { findCard, straighten } from './card.js';
 import { readPunches } from './punches.js';
 import { loadReader, read } from './reader.js';
 import { buildCard, judge, minutes, iso, fromIso, weekdayOf } from './rules.js';
-import { totals, hm, clock } from './hours.js';
+import { totals, hm, clock, OVER_TIMES } from './hours.js';
 import { takePhoto } from './camera.js';
 import { load, store, csv } from './storage.js';
 
@@ -56,6 +56,8 @@ function prepare() {
 async function offline() {
   if (inFrame || !('serviceWorker' in navigator)) return;
   try {
+    // When a new version has been saved, switch to it, but never while a card is open.
+    if (navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener('controllerchange', () => { if (!card && !$('home').hidden) location.reload(); }, { once: true });
     await navigator.serviceWorker.register('service-worker.js');
     await navigator.serviceWorker.ready; // resolves only after every file has been saved
     navigator.storage?.persist?.();
@@ -146,7 +148,7 @@ $('blank').onclick = () => { sheet = null; photo = null; card = { id: null, name
 
 // ---------- the table ----------
 function review() {
-  $('name').value = card.name; $('week').value = card.week; $('rate').value = card.rate;
+  $('name').value = card.name; $('week').value = card.week; payOptions();
   $('names').replaceChildren(...[...new Set(load().map(c => c.name))].map(n => el('option', { value: n })));
   $('cardView').hidden = !sheet; $('cardView').open = false;
   if (sheet) { const c = $('sheet'); c.width = sheet.width; c.height = sheet.height; c.getContext('2d').putImageData(new ImageData(sheet.data, sheet.width, sheet.height), 0, 0); }
@@ -190,23 +192,46 @@ function row(s) {
   }
   paint(); return box;
 }
+const num = v => parseFloat(String(v ?? '').replace(',', '.'));
+function figures() {
+  const rate = num(card.rate) || 0, tax = card.taxOn ? num(card.tax) : null, badTax = card.taxOn && !(tax >= 0 && tax <= 100);
+  return { rate, tax, badTax, t: totals(card.shifts, rate, { overtime: card.overtime, tax: badTax ? null : tax }) };
+}
+function payOptions() { // show the card's pay settings in the form
+  $('rate').value = card.rate; $('overtime').checked = !!card.overtime; $('taxOn').checked = !!card.taxOn; $('tax').value = card.tax ?? ''; $('taxBox').hidden = !card.taxOn;
+}
 function sums() {
-  const rate = parseFloat(String(card.rate).replace(',', '.')) || 0, t = totals(card.shifts, rate), n = t.waiting, held = n > 0 || !card.weekSure;
+  const { rate, tax, badTax, t } = figures(), n = t.waiting, held = n > 0 || !card.weekSure;
   $('banner').hidden = !card.shifts.length && card.weekSure;
   $('banner').className = held ? '' : 'ok';
   $('banner').textContent = n ? `Check ${n} highlighted ${n === 1 ? 'shift' : 'shifts'} before the total is shown` : !card.weekSure ? 'No printed date was found. Set the week below.' : 'Every shift is ready. Compare them with the card before you save.';
   $('hours').textContent = held ? 'Waiting' : hm(t.mins);
-  $('total').textContent = held ? 'Waiting' : t.pay == null ? '$0.00' : usd(t.pay);
-  $('hold').textContent = held ? 'Totals appear once everything above is checked.' : `${(t.mins / 60).toFixed(2)} hours at ${usd(rate)} an hour. Before tax, with no lunch deduction, rounding or overtime.`;
-  $('save').disabled = held || !card.shifts.length;
+  $('total').textContent = held ? 'Waiting' : badTax ? 'Enter tax rate' : usd(t.pay ?? 0);
+  $('totalName').textContent = card.taxOn ? 'Total after tax' : 'Total pay';
+  $('total').classList.toggle('small', held || badTax);
+  const time = m => `${+(m / 60).toFixed(2)} h`, lines = [];
+  if (!held && t.pay != null) {
+    if (t.over) lines.push([`Regular, ${time(t.mins - t.over)} at ${usd(rate)}`, t.regular], [`Overtime, ${time(t.over)} at ${+(rate * OVER_TIMES).toFixed(3) === +(rate * OVER_TIMES).toFixed(2) ? usd(rate * OVER_TIMES) : '$' + rate * OVER_TIMES}`, t.extra]);
+    if (card.taxOn && !badTax) lines.push(['Pay before tax', t.gross], [`Tax at ${tax}%`, -t.taken]);
+  }
+  $('lines').replaceChildren(...lines.map(([k, v]) => el('div', {}, el('span', { textContent: k }), el('b', { textContent: usd(v) }))));
+  $('hold').textContent = held ? 'Totals appear once everything above is checked.' : badTax ? 'Enter a tax rate from 0 to 100, or untick Deduct tax.'
+    : [t.over ? '' : `${(t.mins / 60).toFixed(2)} hours at ${usd(rate)} an hour.`, card.overtime && !t.over ? 'Not over 40 hours, so no overtime.' : '',
+      `Exact punched time, with no lunch deduction or rounding${card.taxOn ? '' : ', before tax'}.`].filter(Boolean).join(' ');
+  $('save').disabled = held || badTax || !card.shifts.length;
 }
 $('name').oninput = e => {
   card.name = e.target.value; dirty = true;
   const last = load().find(c => c.name.toLowerCase() === card.name.trim().toLowerCase());
-  if (last && !card.rate && last.rate) { card.rate = last.rate; $('rate').value = last.rate; sums(); }
+  if (last && !card.rate && !card.overtime && !card.taxOn) { // same person as before: bring back how they are paid
+    Object.assign(card, { rate: last.rate ? String(last.rate) : '', overtime: !!last.overtime, taxOn: last.tax != null, tax: last.tax ?? '' }); payOptions(); sums();
+  }
 };
 $('week').onchange = e => { if (!e.target.value) { e.target.value = card.week; return; } const t = fromIso(e.target.value); card.week = iso(t - weekdayOf(t) * DAY); e.target.value = card.week; card.weekSure = true; dirty = true; days(); };
 $('rate').oninput = e => { e.target.value = e.target.value.replace(/[^\d.,]/g, ''); card.rate = e.target.value; dirty = true; sums(); };
+$('overtime').onchange = e => { card.overtime = e.target.checked; dirty = true; sums(); };
+$('taxOn').onchange = e => { card.taxOn = e.target.checked; $('taxBox').hidden = !card.taxOn; dirty = true; sums(); if (card.taxOn) $('tax').focus(); };
+$('tax').oninput = e => { e.target.value = e.target.value.replace(/[^\d.,]/g, ''); card.tax = e.target.value; dirty = true; sums(); };
 $('again').onclick = async () => { if (await ask('Reading again replaces the times in the table.', 'Read again')) adjust(false); };
 
 // ---------- saving ----------
@@ -215,8 +240,8 @@ $('save').onclick = async () => {
   if (!name) { $('name').focus(); $('hold').textContent = 'Enter a name to save this card.'; return; }
   const list = load(), same = list.find(c => c.id !== card.id && c.week === card.week && c.name.toLowerCase() === name.toLowerCase());
   if (same && !await ask(`${name} already has a saved card for this week. Replace it?`, 'Replace')) return;
-  const rate = parseFloat(String(card.rate).replace(',', '.')) || 0, t = totals(card.shifts, rate);
-  const rec = { id: card.id || String(Date.now()), name, week: card.week, rate: rate || '', off: card.off, mins: t.mins, pay: t.pay, shifts: card.shifts.map(({ day, start, end }) => ({ day, start, end })) };
+  const { rate, tax, t } = figures();
+  const rec = { id: card.id || String(Date.now()), name, week: card.week, rate: rate || '', off: card.off, mins: t.mins, overtime: !!card.overtime, over: t.over, gross: t.gross ?? null, tax, taken: t.taken ?? null, pay: t.pay, shifts: card.shifts.map(({ day, start, end }) => ({ day, start, end })) };
   if (!store([rec, ...list.filter(c => c.id !== rec.id && c !== same)])) { $('hold').textContent = 'This phone would not save the card. Write the total down before you leave.'; return; }
   dirty = false; home();
 };
@@ -225,7 +250,7 @@ function home() {
   $('savedBox').hidden = !list.length; $('exportNote').textContent = '';
   $('saved').replaceChildren(...list.map(c => {
     const open = el('button', {}, c.name, el('small', { textContent: `Week of ${pretty(fromIso(c.week))} · ${hm(c.mins)}` }));
-    open.onclick = () => { sheet = null; card = { ...c, rate: c.rate ? String(c.rate) : '', weekSure: true, shifts: c.shifts.map(s => ({ ...s, crops: [], why: [], ok: true })) }; dirty = false; review(); };
+    open.onclick = () => { sheet = null; card = { ...c, rate: c.rate ? String(c.rate) : '', taxOn: c.tax != null, tax: c.tax ?? '', weekSure: true, shifts: c.shifts.map(s => ({ ...s, crops: [], why: [], ok: true })) }; dirty = false; review(); };
     const del = el('button', { className: 'del', textContent: '×', ariaLabel: `Delete ${c.name}` });
     del.onclick = async () => { if (await ask(`Delete ${c.name}'s card for the week of ${pretty(fromIso(c.week))}?`, 'Delete')) { store(load().filter(x => x.id !== c.id)); home(); } };
     return el('li', {}, open, el('strong', { textContent: c.pay == null ? '' : usd(c.pay) }), del);
